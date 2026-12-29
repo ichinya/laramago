@@ -28,6 +28,11 @@ Factory, model refresh and defensive boundary scanners share source work while
 keeping their own path policy, scan lifecycle and native contracts. See the
 [source query cache contract](docs/source-query-cache.md) for limits and controls.
 
+Version `0.1.11` tracks query values used in migration backfills and recognizes
+resumable changes to column nullability. The analyzer keeps column types when
+it can verify that the migration skips only tables already in the target state.
+Unknown callbacks and unverified changes still trigger schema warnings.
+
 Version `0.1.10` reduces repeated parsing during large codebase scans by retaining
 bounded source query results on disk and sharing read-only extraction across more
 scanners. Migration analysis also tracks lexical callback bindings and reference
