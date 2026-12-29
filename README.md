@@ -438,6 +438,20 @@ statements, bounded to 64 chained calls. Query-builder statements such as
 schema-neutral DML, as does a fixed set of pure PHP functions.
 Query-builder chains that escape through `getConnection()` or use dynamic
 method dispatch remain uncertain because they can execute arbitrary SQL.
+Comparison values in `where()` may come from unchanged rows in a direct chunk
+loop, a literal table list, or a single assignment from a scalar query.
+Grouped subqueries support a literal `COUNT(*)` comparison followed by
+`fromSub()` on the same local builder. A literal boolean argument to a
+resolved application method can rule out a top-level branch when the
+parameter remains unchanged. Reachable calls and arguments are still scanned.
+
+An idempotent `nullable(...)->change()` loop may skip tables already at the
+target nullability. The reader verifies a matching `getColumns()` snapshot,
+the same bounded list of tables, the column name and type, and a strict
+comparison against the requested boolean. Every successful path must invoke
+the same local closure directly or via `DB::transaction()`. Unknown callbacks,
+reassignments and unproven skips retain schema uncertainty.
+
 Native `Schema` catalog reads such as `getColumns()` and
 `getIndexes()`, zero-argument foreign-key toggles, and
 `DB::connection()->getDriverName()` / `transactionLevel()` preserve the schema.

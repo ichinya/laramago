@@ -103,9 +103,9 @@ final class SchemaIndex
                     $this->recordUncertainty($file, $class->getMethod('up') ?? $class, $before);
                     continue;
                 }
-                $closures = $this->boundClosures($up);
+                $bindings = $this->boundValues($up);
                 foreach ($up as $statement) {
-                    $this->migrationStatement($file, $statement, $class, [], $uses, $closures);
+                    $this->migrationStatement($file, $statement, $class, [], $uses, $bindings);
                 }
             }
         }
@@ -309,7 +309,7 @@ final class SchemaIndex
     }
 
     /** @param array<int, true> $visited Helpers and guards expanded in this call chain. */
-    private function migrationStatement(string $file, Node\Stmt $statement, Node\Stmt\Class_ $class, array $visited, array $uses = [], array $sharedClosures = []): void
+    private function migrationStatement(string $file, Node\Stmt $statement, Node\Stmt\Class_ $class, array $visited, array $uses = [], array $bindings = []): void
     {
         $before = [$this->unreadable, $this->uncertain];
         if ($statement instanceof Node\Stmt\If_ && count($visited) < 64) {
@@ -318,7 +318,7 @@ final class SchemaIndex
                 if ($execute) {
                     $visited[spl_object_id($statement)] = true;
                     foreach ($statement->stmts as $inner) {
-                        $this->migrationStatement($file, $inner, $class, $visited, $uses, $sharedClosures);
+                        $this->migrationStatement($file, $inner, $class, $visited, $uses, $bindings);
                     }
                 }
 
@@ -358,18 +358,41 @@ final class SchemaIndex
             // Keep raw SQL and includes visible before expanding its body.
             $this->invalidateStatements($statement->expr->getArgs(), $class);
             $this->recordUncertainty($file, $statement, $before);
+            $change = MigrationNullability::prove($class, $statement->expr, $method);
+            if ($change !== null && ! $this->loopVarMutated($change->loop, $change->loop->valueVar->name)) {
+                $this->applyNullability($change, $method, $class, $uses);
+                $this->recordUncertainty($file, $method->stmts[0], $before);
+
+                return;
+            }
             $visited[spl_object_id($method)] = true;
             // Use-site identities belong to this helper's lexical scope.
-            $sharedClosures = $this->boundClosures($method->stmts ?? []);
+            $bindings = $this->boundValues($method->stmts ?? []);
             foreach ($method->stmts ?? [] as $inner) {
-                $this->migrationStatement($file, $inner, $class, $visited, $uses, $sharedClosures);
+                $this->migrationStatement($file, $inner, $class, $visited, $uses, $bindings);
             }
             // Inner statements anchor their own uncertainty records.
             return;
         }
-        $scan = ['visited' => [], 'unknownMethod' => false, 'depth' => 0, 'uses' => $uses, 'closures' => $sharedClosures];
+        $scan = ['visited' => [], 'unknownMethod' => false, 'depth' => 0, 'uses' => $uses, 'bindings' => $bindings];
         $this->invalidateStatements([$statement], $class, $scan);
         $this->recordUncertainty($file, $statement, $before);
+    }
+
+    /** @param array<string,string> $uses */
+    private function applyNullability(MigrationNullability $change, Node\Stmt\ClassMethod $method, Node\Stmt\Class_ $class, array $uses): void
+    {
+        $type = $this->blueprintType($change->typeMethod);
+        $scan = ['visited' => [], 'unknownMethod' => false, 'depth' => 0, 'uses' => $uses, 'change' => $change->schema];
+        $this->invalidateStatements($method->stmts, $class, $scan);
+        foreach ($change->tables as $table) {
+            $prior = $this->column($table, $change->column);
+            if ($prior === null || $prior->type !== $type) {
+                $this->uncertain[$table] = true;
+                continue;
+            }
+            $this->tables[$table][$change->column] = new Column($type, $change->nullable);
+        }
     }
 
     /** Decide an idempotent column guard only from a complete earlier table. */
@@ -417,12 +440,13 @@ final class SchemaIndex
                 $scan['loopTables'][$id][$table] = true;
             }
         }
-        if (! array_key_exists('closures', $scan)) {
-            $scan['closures'] = $this->boundClosures($nodes);
+        if (! array_key_exists('bindings', $scan)) {
+            $scan['bindings'] = $this->boundValues($nodes);
         }
         foreach ($this->dataReceivers($nodes, $scan['uses'] ?? []) as $id => $_) {
             $scan['dataCalls'][$id] = true;
         }
+        $scan['inputs'] = MigrationQueryInputs::rows($nodes, $this->closureWrites(...)) + ($scan['inputs'] ?? []);
         foreach ((new NodeFinder)->findInstanceOf($nodes, Node\Expr\CallLike::class) as $call) {
             if (isset($guardExceptions[spl_object_id($call)]) || MigrationMetadataRead::connection($call)
                 || MigrationMetadataRead::collection($call)) {
@@ -435,6 +459,7 @@ final class SchemaIndex
                 $blueprintCalls = $this->schemaBlueprintCalls($call);
                 if ($blueprintCalls === null) { $this->unreadable = true; }
                 foreach ($blueprintCalls ?? [] as $id => $_) { $scan['blueprintCalls'][$id] = true; }
+                if ($call === ($scan['change'] ?? null)) { continue; }
                 $table = PhpSource::value(PhpSource::argument($call->args, 0, 'table'));
                 if (
                     is_string($table)
@@ -513,7 +538,11 @@ final class SchemaIndex
             }
             $helper = $this->appMethod($call, $scan['uses'] ?? []);
             if ($helper !== null) {
-                if (isset($scan['visited'][spl_object_id($helper[0])])) {
+                $dead = $this->disabledBranch($call, $helper[0]);
+                // A proof for one set of arguments cannot cover a call with
+                // other arguments in the same scan.
+                $visit = spl_object_id($dead ?? $helper[0]);
+                if (isset($scan['visited'][$visit])) {
                     continue;
                 }
                 if (count($scan['visited']) >= 64) {
@@ -521,10 +550,10 @@ final class SchemaIndex
 
                     continue;
                 }
-                $scan['visited'][spl_object_id($helper[0])] = true;
+                $scan['visited'][$visit] = true;
                 $prevUses = $scan['uses'] ?? [];
                 $scan['uses'] = $helper[2];
-                $this->invalidateFunction($helper[0], $helper[1], $scan);
+                $this->invalidateFunction($helper[0], $helper[1], $scan, $dead);
                 $scan['uses'] = $prevUses;
 
                 continue;
@@ -550,7 +579,8 @@ final class SchemaIndex
                 continue;
             }
             if ($call instanceof Node\Expr\FuncCall) {
-                if ($this->pureBuiltin($call) || $this->higherOrder($call)) {
+                if ($this->pureBuiltin($call) || $this->higherOrder($call)
+                    || isset($scan['inputs'][spl_object_id($call)]) && ! isset($scan['uses']['@data_get'])) {
                     continue;
                 }
                 if (MigrationMetadataRead::container($call)
@@ -675,14 +705,43 @@ final class SchemaIndex
         return $argument === null ? [] : [$argument];
     }
 
-    /** @param array<string, mixed> $scan */
-    private function invalidateFunction(Node\FunctionLike $function, ?Node\Stmt\Class_ $class, array &$scan): void
+    /** A literal boolean can short-circuit an entire top-level guard, including the RHS of &&. */
+    private function disabledBranch(Node\Expr\CallLike $call, Node\Stmt\ClassMethod $method): ?Node\Stmt\If_
     {
-        $previous = $scan['closures'];
+        foreach ($call->args as $argument) {
+            if (! $argument instanceof Node\Arg || $argument->unpack || $argument->byRef) { return null; }
+        }
+        $body = $method->stmts ?? [];
+        foreach ($method->params as $offset => $param) {
+            $name = $param->var->name;
+            if (! is_string($name) || $param->byRef || $param->variadic || ! $param->type instanceof Node\Identifier
+                || strtolower($param->type->toString()) !== 'bool') { continue; }
+            $value = PhpSource::value(PhpSource::argument($call->args, $offset, $name));
+            if (! is_bool($value)) { continue; }
+            $writes = $this->closureWrites($body);
+            if (isset($writes[$name]) || isset($writes['*']) || isset($writes['@jump'])) { continue; }
+            foreach ($body as $statement) {
+                if (! $statement instanceof Node\Stmt\If_ || $statement->else !== null || $statement->elseifs !== []) { continue; }
+                $test = $statement->cond;
+                if ($test instanceof Node\Expr\BinaryOp\BooleanAnd) { $test = $test->left; }
+                if ($value && $test instanceof Node\Expr\BooleanNot) { $test = $test->expr; }
+                elseif ($value) { continue; }
+                if ($test instanceof Node\Expr\Variable && $test->name === $name) { return $statement; }
+            }
+        }
+
+        return null;
+    }
+
+    /** @param array<string, mixed> $scan */
+    private function invalidateFunction(Node\FunctionLike $function, ?Node\Stmt\Class_ $class, array &$scan, ?Node\Stmt\If_ $dead = null): void
+    {
+        $previous = $scan['bindings'];
         $body = $function->getStmts() ?? [];
-        $scan['closures'] = $this->boundClosures($body);
+        if ($dead !== null) { $body = array_filter($body, static fn (Node $statement): bool => $statement !== $dead); }
+        $scan['bindings'] = $this->boundValues($body);
         $this->invalidateStatements($body, $class, $scan);
-        $scan['closures'] = $previous;
+        $scan['bindings'] = $previous;
     }
 
     private function ownScope(string $scope, Node\Stmt\Class_ $class): bool
@@ -880,6 +939,9 @@ final class SchemaIndex
     {
         $uses = [];
         $finder = new NodeFinder;
+        foreach ($finder->findInstanceOf($nodes, Node\Stmt\Function_::class) as $function) {
+            if (strcasecmp($function->name->toString(), 'data_get') === 0) { $uses['@data_get'] = 'shadowed'; }
+        }
         foreach ($finder->findInstanceOf($nodes, Node\Stmt\Use_::class) as $use) {
             if ($use->type !== Node\Stmt\Use_::TYPE_NORMAL) {
                 continue;
@@ -928,13 +990,16 @@ final class SchemaIndex
             $walk = function (Node $node) use (&$walk, &$map, $name, $set): void {
                 if ($node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction
                     || $node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassLike) { return; }
+                $argument = null;
                 if ($node instanceof Node\Expr\StaticCall && ($this->isSchema($node)
                     || (MigrationMetadataRead::database($node) && $node->name instanceof Node\Identifier
                         && strcasecmp($node->name->toString(), 'table') === 0))) {
                     $argument = PhpSource::argument($node->args, 0, 'table');
-                    if ($argument instanceof Node\Expr\Variable && $argument->name === $name) {
-                        foreach ($set as $table) { $map[spl_object_id($argument)][$table] = true; }
-                    }
+                } elseif ($node instanceof Node\Expr\MethodCall) {
+                    $argument = MigrationQueryInputs::comparison($node);
+                }
+                if ($argument instanceof Node\Expr\Variable && $argument->name === $name) {
+                    foreach ($set as $table) { $map[spl_object_id($argument)][$table] = true; }
                 }
                 foreach ($node->getSubNodeNames() as $key) {
                     $value = $node->$key;
@@ -960,11 +1025,12 @@ final class SchemaIndex
                 [$target], static fn (Node $var): bool => $var instanceof Node\Expr\Variable
                     && (! is_string($var->name) || $var->name === $name),
             ) !== null;
+            // In $results[$name] = ..., the index is read, not assigned.
             if (
                 ($node instanceof Node\Expr\Assign || $node instanceof Node\Expr\AssignOp
                 || $node instanceof Node\Expr\PreInc || $node instanceof Node\Expr\PreDec
                 || $node instanceof Node\Expr\PostInc || $node instanceof Node\Expr\PostDec)
-                && $isName($node->var)
+                && $isName($node->var instanceof Node\Expr\ArrayDimFetch ? $node->var->var : $node->var)
             ) {
                 return true;
             }
@@ -1015,9 +1081,9 @@ final class SchemaIndex
      * list. Rewrites, references, jumps and captured callables stay opaque.
      *
      * @param array<array-key, Node> $nodes
-     * @return array<int, Node\Expr\Closure|Node\Expr\ArrowFunction>
+     * @return array<int, Node\Expr>
      */
-    private function boundClosures(array $nodes): array
+    private function boundValues(array $nodes): array
     {
         $bindings = [];
         $scope = function (array $body, int $depth, array $blocked = []) use (&$scope, &$bindings): void {
@@ -1034,7 +1100,8 @@ final class SchemaIndex
                     if (! $allowed || ! $assign instanceof Node\Expr\Assign
                         || ! $assign->var instanceof Node\Expr\Variable || ! is_string($assign->var->name)
                         || ($writes[$assign->var->name] ?? 0) !== 1
-                        || (! $assign->expr instanceof Node\Expr\Closure && ! $assign->expr instanceof Node\Expr\ArrowFunction)
+                        || (! $assign->expr instanceof Node\Expr\Closure && ! $assign->expr instanceof Node\Expr\ArrowFunction
+                            && MigrationQueryInputs::source($assign->expr) === null)
                         || $assign->getEndFilePos() < 0 || $count >= 64) { continue; }
                     $candidates[$assign->var->name] = [$assign->expr, $assign->getEndFilePos()];
                     ++$count;
@@ -1129,16 +1196,17 @@ final class SchemaIndex
         return $writes;
     }
 
-    /** @param array{closures?:array<int,Node\Expr\Closure|Node\Expr\ArrowFunction>} $scan */
+    /** @param array{bindings?:array<int,Node\Expr>} $scan */
     private function boundClosure(Node\Expr\FuncCall $call, array $scan): Node\Expr\Closure|Node\Expr\ArrowFunction|null
     {
         if (! $call->name instanceof Node\Expr\Variable || ! is_string($call->name->name)) {
             return null;
         }
 
-        $closure = $scan['closures'][spl_object_id($call->name)] ?? null;
+        $closure = $scan['bindings'][spl_object_id($call->name)] ?? null;
+        if (! $closure instanceof Node\Expr\Closure && ! $closure instanceof Node\Expr\ArrowFunction) { return null; }
 
-        return $closure === null || $this->opaqueReferenceArguments($call, $closure) ? null : $closure;
+        return $this->opaqueReferenceArguments($call, $closure) ? null : $closure;
     }
 
     /** @param array<string, mixed> $scan */
@@ -1146,9 +1214,9 @@ final class SchemaIndex
     {
         $callback = PhpSource::argument($call->args, 0, 'callback');
         $closure = $callback instanceof Node\Expr\Variable
-            ? $scan['closures'][spl_object_id($callback)] ?? null
+            ? $scan['bindings'][spl_object_id($callback)] ?? null
             : ($callback instanceof Node\Expr\Closure || $callback instanceof Node\Expr\ArrowFunction ? $callback : null);
-        if ($closure === null) { $this->unreadable = true; return; }
+        if (! $closure instanceof Node\Expr\Closure && ! $closure instanceof Node\Expr\ArrowFunction) { $this->unreadable = true; return; }
         if (isset($scan['visited'][spl_object_id($closure)])) { return; }
         if (count($scan['visited']) >= 64) { $this->unreadable = true; return; }
         $scan['visited'][spl_object_id($closure)] = true;
@@ -1170,7 +1238,7 @@ final class SchemaIndex
             && $var->name instanceof Node\Identifier
             && in_array(strtolower($var->name->toString()), ['table', 'query'], true);
 
-        return $builder && $this->dataRootNeutral($var, $scan) && $this->dataCallsNeutral($calls, 'builder');
+        return $builder && $this->dataRootNeutral($var, $scan) && $this->dataCallsNeutral($calls, 'builder', $scan);
     }
 
     /** @return array{Node\Expr,list<Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall>}|null */
@@ -1206,11 +1274,11 @@ final class SchemaIndex
     }
 
     /** @param list<Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall> $calls */
-    private function dataCallsNeutral(array $calls, string $kind): bool
+    private function dataCallsNeutral(array $calls, string $kind, array $scan = []): bool
     {
         foreach ($calls as $call) {
             if (! in_array($kind, ['builder', 'collection'], true)) { return false; }
-            $next = $this->dataMethodResult($call, $kind);
+            $next = $this->dataMethodResult($call, $kind, $scan);
             if ($next === null) { return false; }
             $kind = $next;
         }
@@ -1219,12 +1287,18 @@ final class SchemaIndex
     }
 
     /** A finite native contract: result context and callback positions are both required. */
-    private function dataMethodResult(Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall $call, string $kind): ?string
+    private function dataMethodResult(Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall $call, string $kind, array $scan): ?string
     {
         if (! $call->name instanceof Node\Identifier) { return null; }
         $name = strtolower($call->name->toString());
         $callbacks = [];
         if ($kind === 'builder') {
+            if ($call instanceof Node\Expr\MethodCall && ($name === 'havingraw' || $name === 'fromsub')) {
+                $safe = $name === 'havingraw' ? MigrationQueryInputs::having($call)
+                    : MigrationQueryInputs::subquery($call, $scan['bindings'] ?? []);
+
+                return $safe ? 'builder' : null;
+            }
             $result = match ($name) {
                 'where', 'orwhere', 'wherenull', 'orwherenull', 'wherenotnull', 'orwherenotnull',
                 'wherein', 'orwherein', 'wherenotin', 'orwherenotin', 'wherecolumn', 'orwherecolumn',
@@ -1271,7 +1345,16 @@ final class SchemaIndex
         // These native overloads may execute closure-valued query inputs or defaults.
         if ($kind === 'builder' && in_array($name, ['where', 'orwhere', 'wherein', 'orwherein', 'wherenotin',
             'orwherenotin', 'whereexists', 'wherenotexists', 'select', 'addselect', 'from', 'find', 'delete'], true)) {
-            foreach ($call->args as $arg) { if (! $this->dataValueVisible($arg->value)) { return null; } }
+            $comparison = MigrationQueryInputs::comparison($call);
+            foreach ($call->args as $arg) {
+                if ($arg->value === $comparison) {
+                    $id = spl_object_id($arg->value);
+                    $binding = $scan['bindings'][$id] ?? null;
+                    if (isset($scan['inputs'][$id]) || isset($scan['loopTables'][$id])
+                        || ($binding !== null && MigrationQueryInputs::source($binding) === 'scalar')) { continue; }
+                }
+                if (! $this->dataValueVisible($arg->value)) { return null; }
+            }
         }
         if ($kind === 'builder' && in_array($name, ['orderby', 'orderbydesc', 'latest', 'oldest', 'reorder'], true)
             && ! $this->dataValueVisible(PhpSource::argument($call->args, 0, 'column'))) { return null; }

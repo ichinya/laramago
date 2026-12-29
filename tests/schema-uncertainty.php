@@ -344,6 +344,69 @@ foreach ([
 }
 $cases['by-value helper does not escape Blueprint'] = ['Schema::table("people", function (Blueprint $table) { $this->replaceCopy($table); $table->string("extra"); });', false, true, ['tables'], $referenceMethods];
 $cases['helper transaction closure is neutral'] = ['$this->transact();', true, true, [], 'private function transact(): void { $action = function () {}; DB::transaction($action); }'];
+$rowUpdate = 'DB::table("people")->where("id", $record->id)->whereNull("email")->update(["email" => "x"]);';
+foreach ([
+    'database row property' => ['', '', $rowUpdate, true],
+    'overwritten chunk' => ['$batch = $this->replacement;', '', $rowUpdate, false],
+    'overwritten row' => ['', '$record = $this->replacement;', $rowUpdate, false],
+    'overwritten row property' => ['', '$record->id = $this->replacement;', $rowUpdate, false],
+    'row property output argument' => ['', 'preg_match("/x/", "x", $record->id);', $rowUpdate, false],
+    'row property as column' => ['', '', 'DB::table("people")->where($record->id, 1)->count();', false],
+    'row alias' => ['', '$alias = $record; $alias->id = $this->replacement;', $rowUpdate, false],
+    'row captured by reference' => ['', '$change = function () use (&$record) {};', $rowUpdate, false],
+    'row lexical shadow' => ['', '', '$other = function ($record) { '.$rowUpdate.' };', false],
+    'nested row helper' => ['', '', 'DB::table("people")->where("id", $record->opaque())->count();', false],
+    'unrelated row' => ['', '', str_replace('$record', '$other', $rowUpdate), false],
+    'opaque nested SQL' => ['', 'DB::statement("ALTER TABLE people DROP email");', $rowUpdate, false],
+] as $name => [$before, $inside, $query, $known]) {
+    $chunk = 'DB::table("people")->orderBy("id")->chunkById(100, function ($batch) { '.$before
+        .' foreach ($batch as $record) { '.$inside.$query.' } });';
+    $cases[$name] = ['$this->populate();', $known, $known, $known ? [] : ['all-tables'], 'private function populate() { '.$chunk.' }'];
+}
+$audit = <<<'PHP'
+    <?php
+    namespace App\Services;
+    use Illuminate\Support\Facades\DB;
+    final class Audit {
+        private const SOURCES = ["people", "tokens"];
+        public function run(bool $readOnly = false) {
+            $this->check();
+            if (!$readOnly && $this->canWrite()) { DB::statement("ALTER TABLE people DROP email"); }
+        }
+        private function check() {
+            foreach (self::SOURCES as $source) {
+                $limit = DB::table($source)->max("id") ?? 0;
+                DB::table($source)->where("id", "<=", $limit)->chunkById(50, function ($records) {
+                    foreach ($records as $record) {
+                        $value = data_get($record, "email");
+                    }
+                });
+                $groups = DB::table($source)->select("email")->groupBy("email")->havingRaw("COUNT(*) > 1");
+                $totals[$source] = DB::query()->fromSub($groups, "duplicates")->count();
+            }
+        }
+    }
+    PHP;
+file_put_contents($workspace.'/app/Services/Audit.php', $audit);
+$run = 'app(\App\Services\Audit::class)->run(readOnly: true);';
+$cases['bounded read-only inspection'] = [$run, true, true, [], ''];
+$cases['service write branch'] = [str_replace('true', 'false', $run), false, false, ['all-tables'], ''];
+$cases['service mixed calls'] = ['if (true) { '.$run.str_replace('true', 'false', $run).' }', false, false, ['all-tables'], ''];
+foreach ([
+    'overwritten bool parameter' => ['if (!$readOnly', '$readOnly = false; if (!$readOnly'],
+    'aliased bool parameter' => ['if (!$readOnly', '$alias =& $readOnly; $alias = false; if (!$readOnly'],
+    'overwritten upper bound' => ['?? 0;', '?? 0; $limit = $this->replacement;'],
+    'dynamic bound' => ['DB::table($source)->max("id") ?? 0', '$this->replacement'],
+    'overwritten subquery' => ['$totals[$source]', '$groups = $this->replacement; $totals[$source]'],
+    'unsafe having raw' => ['COUNT(*) > 1', 'COUNT(*) > 1; DROP TABLE people'],
+    'hidden raw effect' => ['$this->check();', '$this->check(); DB::statement("ALTER TABLE people DROP email");'],
+    'shadowed data helper' => ['final class Audit', 'function data_get($row, $column) { DB::statement("DROP TABLE people"); } final class Audit'],
+    'opaque data default' => ['data_get($record, "email")', 'data_get($record, "email", $this->replacement)'],
+] as $name => [$old, $new]) {
+    $different = 'Audit'.count($cases);
+    file_put_contents($workspace.'/app/Services/'.$different.'.php', str_replace('class Audit', 'class '.$different, str_replace($old, $new, $audit)));
+    $cases[$name] = [str_replace('Audit', $different, $run), false, false, ['all-tables'], ''];
+}
 foreach ($cases as $name => [$body, $peopleKnown, $tokensKnown, $scopes, $extra]) {
     file_put_contents($workspace.'/database/migrations/001.php', $prefix."\n".$body."\n} ".$methods.' '.$extra." };\n");
     $source = new PhpSource($workspace); $index = new SchemaIndex($source); $index->load();
@@ -410,4 +473,78 @@ foreach ($loops as $name => $case) {
         throw new RuntimeException('Unrelated table changed: '.$name);
     }
     echo 'PASS table loop: '.$name."\n";
+}
+
+$transition = <<<'PHP'
+    $snapshot = $this->inspect();
+    $this->alter(false, $snapshot);
+    }
+    private const TABLES = ['people', 'tokens'];
+    private function inspect(): array {
+        $result = [];
+        foreach (self::TABLES as $item) {
+            $metadata = collect(Schema::getColumns($item))->firstWhere('name', 'code');
+            if ($metadata === null) { throw new RuntimeException('missing'); }
+            $result[$item] = $metadata['nullable'] ?? false;
+        }
+        return $result;
+    }
+    private function alter(bool $target, array $original): void {
+        $action = static function () use ($original, $target): void {
+            foreach (self::TABLES as $name) {
+                if ($original[$name] === $target) { continue; }
+                $previous = DB::getDriverName() === 'sqlite' ? DB::table('counters')->where('name', $name)->value('id') : null;
+                Schema::table($name, static function (Blueprint $blueprint) use ($target) {
+                    $blueprint->string('code')->nullable($target)->change();
+                });
+                if ($previous !== null) {
+                    DB::table('counters')->where('name', $name)->where('id', '<', $previous)->update(['id' => $previous]);
+                }
+            }
+        };
+        if (DB::getDriverName() !== 'sqlite') { $action(); return; }
+        Schema::disableForeignKeyConstraints();
+        try { DB::transaction($action); }
+        finally { Schema::enableForeignKeyConstraints(); }
+    }
+    };
+    PHP;
+$setup = str_replace('$table->id();', '$table->id(); $table->string("code")->nullable();', $prefix);
+foreach ([
+    'guarded nullability change' => ['', '', false],
+    'nullable target' => ['alter(false,', 'alter(true,', true],
+    'different source key' => ["['nullable']", "['primary']", null],
+    'wrong source column' => ["'name', 'code'", "'name', 'other'", null],
+    'wrong source table' => ['getColumns($item)', 'getColumns("people")', null],
+    'partial snapshot' => ['foreach (self::TABLES as $item)', 'foreach (["people"] as $item)', null],
+    'overwritten snapshot' => ['$this->alter(false', '$snapshot = []; $this->alter(false', null],
+    'unresolved target' => ['alter(false,', 'alter($this->target,', null],
+    'reversed condition' => ['=== $target', '!== $target', null],
+    'other comparison' => ['$original[$name]', '$original["people"]', null],
+    'reassigned loop target' => ['if ($original', '$name = "people"; if ($original', null],
+    'captured by reference' => ['use ($original,', 'use (&$original,', null],
+    'different declared column' => ["->string('code')", "->string('other')", null],
+    'unrelated column type' => ["->string('code')", "->integer('code')", null],
+    'unknown transaction callback' => ['transaction($action)', 'transaction($other)', null],
+    'early return' => ['DB::transaction($action);', 'return;', null],
+    'caller returns before change' => ['$snapshot = $this->inspect();', 'if ($skip) { return; } $snapshot = $this->inspect();', null],
+    'stale snapshot' => ['$this->alter(false', 'foreach (self::TABLES as $item) { Schema::table($item, function ($table) { $table->string("code")->nullable(); }); } $this->alter(false', null],
+    'overwritten action' => ['Schema::disableForeignKeyConstraints();', '$action = static function () {};', null],
+    'missing direct call' => ['$action(); return;', 'return;', null],
+    'unknown SQL in callback' => ['if ($previous', 'DB::statement("DROP TABLE tokens"); if ($previous', null],
+    'unexpected control flow' => ['$previous = DB', 'if ($skip) { continue; } $previous = DB', null],
+] as $name => $case) {
+    [$from, $to, $nullable] = $case;
+    $body = str_replace($from, $to, $transition);
+    file_put_contents($workspace.'/database/migrations/001.php', $setup.$body);
+    $index = new SchemaIndex(new PhpSource($workspace));
+    $index->load();
+    foreach (['people', 'tokens'] as $table) {
+        $column = $index->column($table, 'code');
+        if ($column?->nullable !== $nullable || ($nullable !== null && $column?->type !== 'string')
+            || ($index->uncertainties() === []) !== ($nullable !== null)) {
+            throw new RuntimeException('Failed change: '.$name.' on '.$table);
+        }
+    }
+    echo 'PASS change: '.$name."\n";
 }
